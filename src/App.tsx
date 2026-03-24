@@ -34,6 +34,7 @@ import {
 } from 'firebase/auth';
 import { db, auth } from './firebase';
 import { Room, Player, Message, DrawingLine, UserProfile } from './types';
+import { Language, TRANSLATIONS } from './translations';
 import { WORD_LIST, THEME_WORDS, MODE_CONFIG, ROUND_TIME, TOTAL_ROUNDS, POINTS_PER_GUESS, COINS_PER_GUESS, AVATARS, BRUSH_SKINS, UNLOCKABLE_THEMES, BOT_PERSONALITIES, REPLAY_SPEED, DAILY_REWARDS, LEGENDARY_BUNDLES } from './constants';
 import { getWordPoints } from './botDrawing';
 import { Canvas } from './components/Canvas';
@@ -41,7 +42,7 @@ import { Chat } from './components/Chat';
 import { PlayerList } from './components/PlayerList';
 import { Button } from './components/Button';
 import { motion, AnimatePresence } from 'motion/react';
-import { Plus, LogIn, Trophy, Coins, Palette, Eraser, Trash2, Play, Crown, Loader2, AlertCircle, ShoppingBag, Clock, Zap, X, User as UserIcon, Music, CheckCircle, Edit2, Save, Star, LogOut, Settings, Info, Heart, ExternalLink, BookOpen, TrendingUp, Cloud, Sun, Sparkles, Eye, FastForward, Snowflake, Copy, Pause, Gift, Shield } from 'lucide-react';
+import { Plus, LogIn, Trophy, Coins, Palette, Eraser, Trash2, Play, Crown, Loader2, AlertCircle, AlertTriangle, ShoppingBag, Clock, Zap, X, User as UserIcon, Music, CheckCircle, Edit2, Save, Star, LogOut, Settings, Info, Heart, ExternalLink, BookOpen, TrendingUp, Cloud, Sun, Sparkles, Eye, FastForward, Snowflake, Copy, Pause, Gift, Shield } from 'lucide-react';
 import confetti from 'canvas-confetti';
 import { clsx, type ClassValue } from 'clsx';
 import { twMerge } from 'tailwind-merge';
@@ -691,6 +692,12 @@ export default function App() {
   const [hasUpdatedStats, setHasUpdatedStats] = useState(false);
   const [showBgmOnResults, setShowBgmOnResults] = useState(false);
   const [isBoosterActive, setIsBoosterActive] = useState(false);
+  const [reportingDrawerId, setReportingDrawerId] = useState<string | null>(null);
+  const [selectedLanguage, setSelectedLanguage] = useState<Language>(() => {
+    const saved = localStorage.getItem('zoodle_lang');
+    return (saved as Language) || 'en';
+  });
+  const [showLanguageSelector, setShowLanguageSelector] = useState(() => !localStorage.getItem('zoodle_lang'));
   const [isStreakSaverActive, setIsStreakSaverActive] = useState(false);
   const [guessingStreak, setGuessingStreak] = useState(0);
   const [showInstructions, setShowInstructions] = useState(false);
@@ -706,6 +713,17 @@ export default function App() {
   const [showInfo, setShowInfo] = useState(false);
   const [revealedLetters, setRevealedLetters] = useState<Record<number, string>>({});
   const bgmRef = useRef<HTMLAudioElement | null>(null);
+
+  const t = useCallback((key: string) => {
+    return TRANSLATIONS[selectedLanguage][key] || TRANSLATIONS['en'][key] || key;
+  }, [selectedLanguage]);
+
+  const handleLanguageSelect = (lang: Language) => {
+    setSelectedLanguage(lang);
+    localStorage.setItem('zoodle_lang', lang);
+    setShowLanguageSelector(false);
+    playSound(SOUNDS.CLICK);
+  };
 
   const leaveRoom = async () => {
     if (!user || !currentRoom) return;
@@ -1386,7 +1404,8 @@ export default function App() {
         currentRound: nextRound,
         currentDrawerId: nextDrawer.id,
         currentWord: nextWord,
-        timeLeft: config.roundTime
+        timeLeft: config.roundTime,
+        drawerRewarded: false
       });
 
       // Clear canvas
@@ -1969,6 +1988,7 @@ export default function App() {
       await updateDoc(doc(db, 'rooms', currentRoom.id), { timeLeft: 0 });
 
       // Update score in room and persistent coins
+      const roomRef = doc(db, 'rooms', currentRoom.id);
       const playerRef = doc(db, 'rooms', currentRoom.id, 'players', user.uid);
       const drawerRef = doc(db, 'rooms', currentRoom.id, 'players', currentRoom.currentDrawerId);
       const userRef = doc(db, 'users', user.uid);
@@ -1987,6 +2007,7 @@ export default function App() {
       setGuessingStreak(prev => prev + 1);
 
       await runTransaction(db, async (transaction) => {
+        const rSnap = await transaction.get(roomRef);
         const pSnap = await transaction.get(playerRef);
         const uSnap = await transaction.get(userRef);
         const dSnap = await transaction.get(drawerRef);
@@ -2002,17 +2023,21 @@ export default function App() {
         }
 
         // Drawer reward: +50 coins for drawing correctly (someone guessed)
-        if (dSnap.exists()) {
-          const dData = dSnap.data();
-          transaction.update(drawerRef, {
-            coins: (dData.coins || 0) + 50
-          });
-        }
-        if (duSnap.exists()) {
-          const duData = duSnap.data();
-          transaction.update(drawerUserRef, {
-            totalCoins: (duData.totalCoins || 0) + 50
-          });
+        // Only reward once per round
+        if (rSnap.exists() && !rSnap.data().drawerRewarded) {
+          if (dSnap.exists()) {
+            const dData = dSnap.data();
+            transaction.update(drawerRef, {
+              coins: (dData.coins || 0) + 50
+            });
+          }
+          if (duSnap.exists()) {
+            const duData = duSnap.data();
+            transaction.update(drawerUserRef, {
+              totalCoins: (duData.totalCoins || 0) + 50
+            });
+          }
+          transaction.update(roomRef, { drawerRewarded: true });
         }
 
         const currentTotalCoins = uSnap.exists() ? (uSnap.data().totalCoins || 0) : 0;
@@ -2245,32 +2270,37 @@ export default function App() {
   const reportDrawer = async (drawerId: string) => {
     if (!currentRoom || !user) return;
     
-    if (!window.confirm("Are you sure the drawer is drawing the wrong word? They will lose 100 coins.")) {
-      return;
-    }
-
     try {
       const userRef = doc(db, 'users', drawerId);
+      const playerRef = doc(db, 'rooms', currentRoom.id, 'players', drawerId);
       
       await runTransaction(db, async (transaction) => {
         const userDoc = await transaction.get(userRef);
+        const playerDoc = await transaction.get(playerRef);
+        
         if (!userDoc.exists()) return;
         
-        const currentCoins = userDoc.data().coins || 0;
-        transaction.update(userRef, { coins: Math.max(0, currentCoins - 100) });
+        const currentTotalCoins = userDoc.data().totalCoins || 0;
+        transaction.update(userRef, { totalCoins: Math.max(0, currentTotalCoins - 100) });
         
+        if (playerDoc.exists()) {
+          const currentPlayerCoins = playerDoc.data().coins || 0;
+          transaction.update(playerRef, { coins: Math.max(0, currentPlayerCoins - 100) });
+        }
+
         const messagesRef = collection(db, 'rooms', currentRoom.id, 'messages');
         const newMessageRef = doc(messagesRef);
         transaction.set(newMessageRef, {
-          text: `${userDoc.data().name} lost 100 coins for drawing the wrong word!`,
+          text: `${userDoc.data().displayName || 'Drawer'} lost 100 coins for drawing the wrong word!`,
           senderId: 'system',
           senderName: 'System',
-          timestamp: serverTimestamp(),
+          createdAt: serverTimestamp(),
           type: 'system'
         });
       });
       
       showToast("Drawer reported!", "success");
+      setReportingDrawerId(null);
     } catch (error) {
       console.error("Error reporting drawer:", error);
       showToast("Failed to report drawer.", "error");
@@ -3167,7 +3197,7 @@ export default function App() {
                                   ]} 
                                   isReadOnly={true}
                                 />
-                                <div className="absolute bottom-1 right-2 text-[8px] font-bold text-slate-400 uppercase">Preview</div>
+                                <div className="absolute bottom-1 right-2 text-[8px] font-bold text-slate-400 uppercase">{t('preview')}</div>
                               </div>
                             </motion.div>
                           )}
@@ -3188,7 +3218,7 @@ export default function App() {
                           </div>
                           {userInventory.unlockedThemes.includes(theme.id) && (
                             <div className="bg-emerald-600 text-white text-[10px] font-black px-2 py-1 rounded-full uppercase">
-                              Unlocked
+                              {t('unlocked')}
                             </div>
                           )}
                         </div>
@@ -3206,7 +3236,7 @@ export default function App() {
                         playSound={playSound}
                         icon={userInventory.unlockedThemes.includes(theme.id) ? undefined : Coins}
                       >
-                        {userInventory.unlockedThemes.includes(theme.id) ? "Owned" : theme.cost}
+                        {userInventory.unlockedThemes.includes(theme.id) ? t('owned') : theme.cost}
                       </Button>
                     </div>
                   ))}
@@ -3218,9 +3248,9 @@ export default function App() {
                   <div className="p-4 bg-amber-50 border border-amber-100 rounded-2xl mb-2">
                     <p className="text-xs font-bold text-amber-700 flex items-center gap-2">
                       <Star size={14} />
-                      LEGENDARY BUNDLES
+                      {t('legendaryBundles')}
                     </p>
-                    <p className="text-[10px] text-amber-600">Exclusive items and massive coin packs for real money.</p>
+                    <p className="text-[10px] text-amber-600">{t('legendaryBundlesDesc')}</p>
                   </div>
                   
                   {LEGENDARY_BUNDLES.map((bundle) => (
@@ -3245,7 +3275,7 @@ export default function App() {
                           onClick={() => buyLegendaryBundle(bundle.id)}
                           playSound={playSound}
                         >
-                          Buy Now
+                          {t('buyNow')}
                         </Button>
                       </div>
                     </div>
@@ -3255,7 +3285,7 @@ export default function App() {
 
               {!currentRoom && (
                 <p className="mt-6 text-center text-sm text-slate-400 italic">
-                  Items purchased here will be added to your inventory for future games.
+                  {t('shopFooter')}
                 </p>
               )}
             </div>
@@ -3272,7 +3302,7 @@ export default function App() {
           >
             <div className="bg-white p-4 md:p-8 rounded-3xl shadow-xl border border-slate-100">
               <div className="flex items-center justify-between mb-6 md:mb-8">
-                <h2 className="text-2xl md:text-3xl font-black text-slate-900 italic uppercase">Settings</h2>
+                <h2 className="text-2xl md:text-3xl font-black text-slate-900 italic uppercase">{t('settings')}</h2>
                 <Button 
                   variant="ghost"
                   size="sm"
@@ -3288,7 +3318,7 @@ export default function App() {
 
               <div className="space-y-4 md:space-y-6">
                 <div className="p-4 md:p-6 rounded-2xl border border-slate-100 bg-slate-50/50 space-y-4 md:space-y-6">
-                  <h3 className="text-xs font-bold text-slate-400 uppercase tracking-widest">Audio Settings</h3>
+                  <h3 className="text-xs font-bold text-slate-400 uppercase tracking-widest">{t('audioSettings')}</h3>
                   
                   <div className="flex items-center justify-between">
                     <div className="flex items-center gap-3">
@@ -3296,8 +3326,8 @@ export default function App() {
                         <Music size={20} />
                       </div>
                       <div>
-                        <div className="font-bold text-slate-700">Background Music</div>
-                        <div className="text-xs text-slate-400">Toggle ambient game music</div>
+                        <div className="font-bold text-slate-700">{t('bgm')}</div>
+                        <div className="text-xs text-slate-400">{t('bgmDesc')}</div>
                       </div>
                     </div>
                     <Button 
@@ -3319,7 +3349,7 @@ export default function App() {
 
                   <div className="space-y-2">
                     <div className="flex justify-between text-xs font-bold text-slate-400 uppercase">
-                      <span>Music Volume</span>
+                      <span>{t('musicVolume')}</span>
                       <span>{Math.round(bgmVolume * 100)}%</span>
                     </div>
                     <input 
@@ -3331,7 +3361,7 @@ export default function App() {
                   </div>
                   <div className="space-y-2">
                     <div className="flex justify-between text-xs font-bold text-slate-400 uppercase">
-                      <span>SFX Volume</span>
+                      <span>{t('sfxVolume')}</span>
                       <span>{Math.round(sfxVolume * 100)}%</span>
                     </div>
                     <input 
@@ -3344,7 +3374,7 @@ export default function App() {
                 </div>
 
                 <div className="p-6 rounded-2xl border border-slate-100 bg-slate-50/50">
-                  <h3 className="text-sm font-bold text-slate-400 uppercase tracking-widest mb-4">Application</h3>
+                  <h3 className="text-sm font-bold text-slate-400 uppercase tracking-widest mb-4">{t('application')}</h3>
                   <Button 
                     variant="ghost"
                     size="sm"
@@ -3359,8 +3389,8 @@ export default function App() {
                         <Info size={20} />
                       </div>
                       <div className="text-left">
-                        <div className="font-bold text-slate-700 group-hover:text-indigo-600 transition-colors">App Info</div>
-                        <div className="text-xs text-slate-400">Version, credits and how to play</div>
+                        <div className="font-bold text-slate-700 group-hover:text-indigo-600 transition-colors">{t('appInfo')}</div>
+                        <div className="text-xs text-slate-400">{t('appInfoDesc')}</div>
                       </div>
                     </div>
                     <div className={cn("transition-transform duration-300", showInfo ? "rotate-180" : "")}>
@@ -3383,8 +3413,8 @@ export default function App() {
                         <Play size={20} fill="currentColor" />
                       </div>
                       <div className="text-left">
-                        <div className="font-bold text-slate-700 group-hover:text-indigo-600 transition-colors">Video Tutorial</div>
-                        <div className="text-xs text-slate-400">Watch how to play Zoodle</div>
+                        <div className="font-bold text-slate-700 group-hover:text-indigo-600 transition-colors">{t('videoTutorial')}</div>
+                        <div className="text-xs text-slate-400">{t('videoTutorialDesc')}</div>
                       </div>
                     </div>
                     <ExternalLink size={20} className="text-slate-300 group-hover:text-indigo-400 transition-colors" />
@@ -3402,8 +3432,8 @@ export default function App() {
                         <Heart size={20} fill="currentColor" />
                       </div>
                       <div className="text-left">
-                        <div className="font-bold text-slate-700 group-hover:text-rose-600 transition-colors">About Us</div>
-                        <div className="text-xs text-slate-400">Visit our team profile</div>
+                        <div className="font-bold text-slate-700 group-hover:text-rose-600 transition-colors">{t('aboutUs')}</div>
+                        <div className="text-xs text-slate-400">{t('aboutUsDesc')}</div>
                       </div>
                     </div>
                     <ExternalLink size={20} className="text-slate-300 group-hover:text-rose-400 transition-colors" />
@@ -3419,28 +3449,28 @@ export default function App() {
                       >
                         <div className="pt-6 mt-6 border-t border-slate-200 space-y-4">
                           <div>
-                            <h4 className="text-xs font-black text-slate-900 uppercase mb-2">About Zoodle</h4>
+                            <h4 className="text-xs font-black text-slate-900 uppercase mb-2">{t('aboutZoodle')}</h4>
                             <p className="text-sm text-slate-500 leading-relaxed">
-                              Zoodle is a real-time multiplayer drawing and guessing game. Express your creativity, guess words, and climb the leaderboard!
+                              {t('aboutZoodleDesc')}
                             </p>
                           </div>
                           <div className="grid grid-cols-2 gap-4">
                             <div>
-                              <h4 className="text-xs font-black text-slate-900 uppercase mb-1">Version</h4>
+                              <h4 className="text-xs font-black text-slate-900 uppercase mb-1">{t('version')}</h4>
                               <p className="text-sm text-slate-500">2.1.0-stable</p>
                             </div>
                             <div>
-                              <h4 className="text-xs font-black text-slate-900 uppercase mb-1">Engine</h4>
+                              <h4 className="text-xs font-black text-slate-900 uppercase mb-1">{t('engine')}</h4>
                               <p className="text-sm text-slate-500">React + Firebase</p>
                             </div>
                           </div>
                           <div>
-                            <h4 className="text-xs font-black text-slate-900 uppercase mb-2">How to Play</h4>
+                            <h4 className="text-xs font-black text-slate-900 uppercase mb-2">{t('howToPlay')}</h4>
                             <ul className="text-sm text-slate-500 space-y-1 list-disc pl-4">
-                              <li>Join or create a room with friends.</li>
-                              <li>When it's your turn, draw the assigned word.</li>
-                              <li>Others guess the word in the chat.</li>
-                              <li>Earn points for correct guesses and good drawings!</li>
+                              <li>{t('howToPlayStep1')}</li>
+                              <li>{t('howToPlayStep2')}</li>
+                              <li>{t('howToPlayStep3')}</li>
+                              <li>{t('howToPlayStep4')}</li>
                             </ul>
                           </div>
                         </div>
@@ -3452,7 +3482,7 @@ export default function App() {
 
               <div className="mt-8 pt-8 border-t border-slate-100 text-center">
                 <p className="text-[10px] font-bold text-slate-300 uppercase tracking-[0.2em]">
-                  Made with ❤️ for the Zoodle Community
+                  {t('madeWithLove')}
                 </p>
               </div>
             </div>
@@ -3473,7 +3503,7 @@ export default function App() {
                   <div className="w-12 h-12 bg-indigo-100 rounded-2xl flex items-center justify-center text-indigo-600">
                     <Play size={24} fill="currentColor" />
                   </div>
-                  <h2 className="text-2xl md:text-3xl font-black text-slate-900 italic uppercase tracking-tight">Tutorial</h2>
+                  <h2 className="text-2xl md:text-3xl font-black text-slate-900 italic uppercase tracking-tight">{t('tutorial')}</h2>
                 </div>
                 <Button 
                   variant="ghost"
@@ -3502,16 +3532,16 @@ export default function App() {
 
               <div className="mt-8 grid grid-cols-1 md:grid-cols-3 gap-4">
                 <div className="p-4 rounded-xl bg-slate-50 border border-slate-100">
-                  <div className="font-bold text-indigo-600 mb-1 text-[10px] uppercase tracking-widest">Step 1</div>
-                  <div className="text-sm text-slate-600">Join a room or create your own to play with friends.</div>
+                  <div className="font-bold text-indigo-600 mb-1 text-[10px] uppercase tracking-widest">{t('step1')}</div>
+                  <div className="text-sm text-slate-600">{t('step1Desc')}</div>
                 </div>
                 <div className="p-4 rounded-xl bg-slate-50 border border-slate-100">
-                  <div className="font-bold text-indigo-600 mb-1 text-[10px] uppercase tracking-widest">Step 2</div>
-                  <div className="text-sm text-slate-600">When it's your turn, draw the word shown at the top.</div>
+                  <div className="font-bold text-indigo-600 mb-1 text-[10px] uppercase tracking-widest">{t('step2')}</div>
+                  <div className="text-sm text-slate-600">{t('step2Desc')}</div>
                 </div>
                 <div className="p-4 rounded-xl bg-slate-50 border border-slate-100">
-                  <div className="font-bold text-indigo-600 mb-1 text-[10px] uppercase tracking-widest">Step 3</div>
-                  <div className="text-sm text-slate-600">Guess other players' drawings in the chat to earn points!</div>
+                  <div className="font-bold text-indigo-600 mb-1 text-[10px] uppercase tracking-widest">{t('step3')}</div>
+                  <div className="text-sm text-slate-600">{t('step3Desc')}</div>
                 </div>
               </div>
             </div>
@@ -3562,7 +3592,7 @@ export default function App() {
                       isBgmEnabled ? "bg-indigo-50 border-indigo-200 text-indigo-600" : "bg-white border-slate-200 text-slate-400"
                     )}
                     onClick={toggleBgm}
-                    title={isBgmEnabled ? "Disable Background Music" : "Enable Background Music"}
+                    title={isBgmEnabled ? t('disableBgm') : t('enableBgm')}
                     playSound={playSound}
                   />
                   <Button
@@ -3574,7 +3604,7 @@ export default function App() {
                       setView('settings');
                       playSound(SOUNDS.CLICK);
                     }}
-                    title="Settings"
+                    title={t('settings')}
                   />
                   <Button
                     variant="ghost"
@@ -3586,7 +3616,7 @@ export default function App() {
                       playSound(SOUNDS.CLICK);
                     }}
                   >
-                    Shop
+                    {t('shop')}
                   </Button>
                   <Button
                     variant="ghost"
@@ -3602,7 +3632,7 @@ export default function App() {
                       playSound(SOUNDS.CLICK);
                     }}
                   >
-                    Rewards
+                    {t('rewards')}
                     {((Date.now() - (dailyRewards?.lastClaimedAt || 0)) / (1000 * 60 * 60) >= 24 || dailyRewards?.lastClaimedAt === 0) && dailyRewards?.isBeginnerTrackActive && (
                       <span className="absolute -top-1 -right-1 w-3 h-3 bg-rose-500 rounded-full border-2 border-white animate-pulse" />
                     )}
@@ -3617,7 +3647,7 @@ export default function App() {
                       playSound(SOUNDS.CLICK);
                     }}
                   >
-                    Leaderboard
+                    {t('leaderboard')}
                   </Button>
                   <Button
                     size="sm"
@@ -3628,7 +3658,7 @@ export default function App() {
                       playSound(SOUNDS.CLICK);
                     }}
                   >
-                    Tutorial
+                    {t('tutorial')}
                   </Button>
                   <div className="bg-yellow-50 px-4 py-2 rounded-full border border-yellow-100 flex items-center gap-2 shadow-sm">
                     <Coins size={20} className="text-yellow-500" />
@@ -3644,26 +3674,26 @@ export default function App() {
 
             <div className="bg-white p-4 md:p-8 rounded-3xl shadow-xl border border-slate-200">
               <div className="mb-6 md:mb-8">
-                <label className="block text-sm font-bold text-slate-700 mb-2 uppercase tracking-wider">Your Nickname</label>
+                <label className="block text-sm font-bold text-slate-700 mb-2 uppercase tracking-wider">{t('yourNickname')}</label>
                 <div className="flex flex-col sm:flex-row gap-2">
                   <input 
                     type="text" 
                     value={playerName}
                     onChange={(e) => setPlayerName(e.target.value)}
-                    placeholder="Enter a cool name..."
+                    placeholder={t('enterCoolName')}
                     className="flex-1 bg-slate-50 border-2 border-slate-100 rounded-2xl px-6 py-3 md:py-4 text-lg font-bold focus:border-indigo-500 focus:outline-none transition-colors"
                   />
                   <Button
                     onClick={() => updatePlayerName(playerName)}
                     playSound={playSound}
                   >
-                    Save
+                    {t('save')}
                   </Button>
                 </div>
               </div>
 
               <div className="mb-6 md:mb-8">
-                <label className="block text-sm font-bold text-slate-700 mb-2 uppercase tracking-wider">Standard Modes</label>
+                <label className="block text-sm font-bold text-slate-700 mb-2 uppercase tracking-wider">{t('standardModes')}</label>
                 <div className="grid grid-cols-3 gap-2 mb-4">
                   {(['classic', 'theme', 'speed'] as const).map((mode) => (
                     <Button
@@ -3679,12 +3709,12 @@ export default function App() {
                       onClick={() => setSelectedMode(mode)}
                       playSound={playSound}
                     >
-                      {mode}
+                      {t(mode)}
                     </Button>
                   ))}
                 </div>
 
-                <label className="block text-sm font-bold text-slate-700 mb-2 uppercase tracking-wider">Special Events</label>
+                <label className="block text-sm font-bold text-slate-700 mb-2 uppercase tracking-wider">{t('specialEvents')}</label>
                 <div className="grid grid-cols-1 gap-2">
                   <Button
                     variant={selectedMode === 'climb' ? 'primary' : 'ghost'}
@@ -3699,15 +3729,15 @@ export default function App() {
                     onClick={() => setSelectedMode('climb')}
                     playSound={playSound}
                   >
-                    Climb Mode
+                    {t('climbMode')}
                   </Button>
                 </div>
 
                 <p className="mt-4 p-3 bg-slate-50 rounded-xl text-[10px] text-slate-500 font-medium italic border border-slate-100">
-                  {selectedMode === 'classic' && "Standard drawing and guessing. 60s rounds."}
-                  {selectedMode === 'theme' && "Specific categories with bonus points! 80s rounds."}
-                  {selectedMode === 'speed' && "Rapid fire rounds! Only 20s to draw."}
-                  {selectedMode === 'climb' && "10 rounds of high-stakes drawing! 45s rounds."}
+                  {selectedMode === 'classic' && t('classicDesc')}
+                  {selectedMode === 'theme' && t('themeDesc')}
+                  {selectedMode === 'speed' && t('speedDesc')}
+                  {selectedMode === 'climb' && t('climbDesc')}
                 </p>
               </div>
 
@@ -3732,8 +3762,8 @@ export default function App() {
                   playSound={playSound}
                 >
                   {selectedMode === 'climb' 
-                    ? (hasWatchedClimbIntro ? 'PLAY CLIMB MODE' : 'WATCH INTRO & PLAY') 
-                    : 'Quick Play'}
+                    ? (hasWatchedClimbIntro ? t('playClimbMode') : t('watchIntroPlay')) 
+                    : t('quickPlay')}
                 </Button>
                 <Button 
                   variant="outline"
@@ -3744,12 +3774,12 @@ export default function App() {
                   disabled={!playerName.trim()}
                   playSound={playSound}
                 >
-                  Create Room
+                  {t('createRoom')}
                 </Button>
                 <div className="relative h-full">
                   <input 
                     type="text" 
-                    placeholder="Room ID..."
+                    placeholder={t('roomIdPlaceholder')}
                     className="w-full h-full bg-slate-50 border-2 border-slate-100 rounded-2xl px-6 py-4 pr-16 font-bold focus:border-indigo-500 focus:outline-none transition-colors"
                     onKeyDown={(e) => e.key === 'Enter' && joinRoom((e.target as HTMLInputElement).value)}
                   />
@@ -3759,7 +3789,7 @@ export default function App() {
                     icon={LogIn}
                     className="absolute right-2 top-1/2 -translate-y-1/2"
                     onClick={() => {
-                      const input = document.querySelector('input[placeholder="Room ID..."]') as HTMLInputElement;
+                      const input = document.querySelector('input[placeholder="' + t('roomIdPlaceholder') + '"]') as HTMLInputElement;
                       if (input) joinRoom(input.value);
                     }}
                     playSound={playSound}
@@ -3788,33 +3818,33 @@ export default function App() {
                       onClick={leaveRoom}
                       playSound={playSound}
                     >
-                      Leave
+                      {t('leave')}
                     </Button>
                     <h2 className="text-2xl md:text-3xl font-black italic">{currentRoom.name}</h2>
                   </div>
                   <div className="flex items-center justify-center sm:justify-start gap-2 text-indigo-100 opacity-80 font-medium">
-                    <span>Room ID: {currentRoom.id}</span>
+                    <span>{t('roomId')}: {currentRoom.id}</span>
                     <Button 
                       variant="ghost"
                       size="sm"
                       icon={Copy}
                       onClick={() => {
                         navigator.clipboard.writeText(currentRoom.id);
-                        showToast('Room ID copied to clipboard!');
+                        showToast(t('roomIdCopied'));
                       }}
                       playSound={playSound}
-                      title="Copy Room ID"
+                      title={t('copyRoomId')}
                     />
                   </div>
                 </div>
                 <div className="flex gap-2">
                   <div className="bg-white/20 px-4 py-2 rounded-full font-bold flex items-center gap-2 text-sm">
                     {currentRoom.mode === 'climb' && <TrendingUp size={16} className="text-emerald-300" />}
-                    <span className="capitalize">{currentRoom.mode} Mode</span>
+                    <span className="capitalize">{t(currentRoom.mode)} {t('mode')}</span>
                   </div>
                   <div className="bg-white/20 px-4 py-2 rounded-full font-bold flex items-center gap-2 text-sm">
                     <Crown size={16} className="text-amber-300" />
-                    Lobby
+                    {t('lobby')}
                   </div>
                 </div>
               </div>
@@ -3822,7 +3852,7 @@ export default function App() {
               <div className="p-4 md:p-8 grid grid-cols-1 lg:grid-cols-3 gap-8">
                 <div className="lg:col-span-2">
                   <h3 className="text-lg font-bold text-slate-800 mb-4 flex items-center gap-2">
-                    Players ({players.length})
+                    {t('players')} ({players.length})
                   </h3>
                   <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 md:gap-4">
                     {players.map(p => (
@@ -3844,7 +3874,7 @@ export default function App() {
                         ) : (
                           <span className="font-bold text-slate-700 truncate w-full text-center text-sm">{p.name}</span>
                         )}
-                        {p.isHost && <span className="text-[8px] md:text-[10px] bg-amber-100 text-amber-700 px-2 py-0.5 rounded-full font-bold uppercase">Host</span>}
+                        {p.isHost && <span className="text-[8px] md:text-[10px] bg-amber-100 text-amber-700 px-2 py-0.5 rounded-full font-bold uppercase">{t('host')}</span>}
                       </div>
                     ))}
                   </div>
@@ -3860,7 +3890,7 @@ export default function App() {
                         onClick={startGame}
                         playSound={playSound}
                       >
-                        Start Game
+                        {t('startGame')}
                       </Button>
                       {players.length < 10 && (
                         <Button 
@@ -3881,7 +3911,7 @@ export default function App() {
                                 isBot: true,
                                 lastActive: new Date().toISOString()
                               });
-                              showToast('Bot added!');
+                              showToast(t('botAdded'));
                             } catch (e) {
                               console.error(e);
                             } finally {
@@ -3890,13 +3920,13 @@ export default function App() {
                           }}
                           playSound={playSound}
                         >
-                          Add AI Bot
+                          {t('addAiBot')}
                         </Button>
                       )}
                     </div>
                   ) : (
                     <div className="bg-slate-100 p-4 md:p-6 rounded-2xl text-center text-slate-500 font-medium">
-                      Waiting for host to start...
+                      {t('waitingForHost')}
                     </div>
                   )}
                   <Button 
@@ -3907,7 +3937,7 @@ export default function App() {
                     onClick={() => setView('landing')}
                     playSound={playSound}
                   >
-                    Leave Room
+                    {t('leaveRoom')}
                   </Button>
                 </div>
               </div>
@@ -3928,20 +3958,20 @@ export default function App() {
             )}>
               <div className="flex items-center gap-4 md:gap-6">
                 <div className="flex flex-col">
-                  <span className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Mode</span>
+                  <span className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">{t('mode')}</span>
                   <div className="flex items-center gap-1">
                     {currentRoom.mode === 'climb' && <TrendingUp size={12} className="text-emerald-500" />}
-                    <span className="text-sm font-black text-indigo-400 capitalize">{currentRoom.mode}</span>
+                    <span className="text-sm font-black text-indigo-400 capitalize">{t(currentRoom.mode)}</span>
                   </div>
                 </div>
                 <div className="h-10 w-px bg-slate-100 hidden md:block" />
                 <div className="flex flex-col">
-                  <span className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Round</span>
+                  <span className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">{t('round')}</span>
                   <span className="text-xl font-black text-indigo-600">{currentRoom.currentRound} / {currentRoom.totalRounds}</span>
                 </div>
                 <div className="h-10 w-px bg-slate-100 hidden md:block" />
                 <div className="flex flex-col">
-                  <span className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Time Left</span>
+                  <span className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">{t('timeLeft')}</span>
                   <span className={cn("text-xl font-black", currentRoom.timeLeft < 10 ? "text-rose-500 animate-pulse" : "text-slate-800")}>
                     {currentRoom.timeLeft}s
                   </span>
@@ -3951,12 +3981,12 @@ export default function App() {
               <div className="flex-1 text-center w-full md:w-auto">
                 {user.uid === currentRoom.currentDrawerId ? (
                   <div className="inline-block bg-indigo-50 px-4 md:px-6 py-2 rounded-full border border-indigo-100 w-full md:w-auto">
-                    <span className="text-[10px] md:text-xs font-bold text-indigo-400 uppercase mr-2">Draw:</span>
+                    <span className="text-[10px] md:text-xs font-bold text-indigo-400 uppercase mr-2">{t('draw')}:</span>
                     <span className="text-lg md:text-xl font-black text-indigo-700 tracking-widest uppercase">{currentRoom.currentWord}</span>
                   </div>
                 ) : (
                   <div className="inline-block bg-slate-50 px-4 md:px-6 py-2 rounded-full border border-slate-100 w-full md:w-auto">
-                    <span className="text-[10px] md:text-xs font-bold text-slate-400 uppercase mr-2">Guess the word:</span>
+                    <span className="text-[10px] md:text-xs font-bold text-slate-400 uppercase mr-2">{t('guessTheWord')}:</span>
                     <span className="text-lg md:text-xl font-black text-slate-800 tracking-widest">
                       {currentRoom.currentWord.split('').map((c, i) => (c === ' ' ? ' ' : (revealedLetters[i] || '_'))).join(' ')}
                     </span>
@@ -3973,7 +4003,7 @@ export default function App() {
                   onClick={leaveRoom}
                   playSound={playSound}
                 >
-                  Leave
+                  {t('leave')}
                 </Button>
                 <Button 
                   variant="outline"
@@ -3985,7 +4015,7 @@ export default function App() {
                     playSound(SOUNDS.CLICK);
                   }}
                 >
-                  Shop
+                  {t('shop')}
                 </Button>
                 <div className="bg-yellow-50 px-3 md:px-4 py-2 rounded-full border border-yellow-100 flex items-center gap-2">
                   <Coins size={14} className="text-yellow-500" />
@@ -4001,7 +4031,7 @@ export default function App() {
                     players={players} 
                     currentDrawerId={currentRoom.currentDrawerId} 
                     variant="horizontal" 
-                    onReportDrawer={reportDrawer}
+                    onReportDrawer={setReportingDrawerId}
                     currentUserId={user.uid}
                   />
                 </div>
@@ -4013,7 +4043,7 @@ export default function App() {
                     <PlayerList 
                       players={players} 
                       currentDrawerId={currentRoom.currentDrawerId} 
-                      onReportDrawer={reportDrawer}
+                      onReportDrawer={setReportingDrawerId}
                       currentUserId={user.uid}
                     />
                   </div>
@@ -4021,7 +4051,7 @@ export default function App() {
                   {/* Inventory & Tools */}
                   <div className="flex flex-row lg:flex-col gap-2 md:gap-4 shrink-0">
                     <div className="flex-1 lg:flex-none bg-white p-3 md:p-4 rounded-xl border border-slate-200 shadow-sm space-y-2 md:space-y-4">
-                      <h3 className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Inventory</h3>
+                      <h3 className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">{t('inventory')}</h3>
                       <div className="grid grid-cols-3 md:grid-cols-2 lg:grid-cols-2 gap-2">
                         <Button 
                           variant="ghost"
@@ -4031,7 +4061,7 @@ export default function App() {
                           onClick={() => usePowerup('freeze')}
                           disabled={userInventory.freeze <= 0}
                           playSound={playSound}
-                          title="Time Freeze (+15s)"
+                          title={`${t('shop_freeze')} (+15s)`}
                         >
                           <span className="text-[8px] md:text-[10px] font-black">{userInventory.freeze}</span>
                         </Button>
@@ -4043,7 +4073,7 @@ export default function App() {
                           onClick={() => usePowerup('hint')}
                           disabled={userInventory.hint <= 0}
                           playSound={playSound}
-                          title="Letter Hint"
+                          title={t('shop_hint')}
                         >
                           <span className="text-[8px] md:text-[10px] font-black">{userInventory.hint}</span>
                         </Button>
@@ -4055,7 +4085,7 @@ export default function App() {
                           onClick={() => usePowerup('reveal')}
                           disabled={userInventory.reveal <= 0}
                           playSound={playSound}
-                          title="Category Reveal"
+                          title={t('shop_reveal')}
                         >
                           <span className="text-[8px] md:text-[10px] font-black">{userInventory.reveal}</span>
                         </Button>
@@ -4067,7 +4097,7 @@ export default function App() {
                           onClick={() => usePowerup('skip')}
                           disabled={userInventory.skip <= 0 || user.uid !== currentRoom.currentDrawerId}
                           playSound={playSound}
-                          title="Skip Word (Drawer Only)"
+                          title={`${t('shop_skip')} (${t('drawing')} Only)`}
                         >
                           <span className="text-[8px] md:text-[10px] font-black">{userInventory.skip}</span>
                         </Button>
@@ -4079,7 +4109,7 @@ export default function App() {
                           onClick={() => usePowerup('magnet')}
                           disabled={userInventory.magnet <= 0}
                           playSound={playSound}
-                          title="Magnet (First/Last Letters)"
+                          title={t('shop_magnet')}
                         >
                           <span className="text-[8px] md:text-[10px] font-black">{userInventory.magnet}</span>
                         </Button>
@@ -4094,7 +4124,7 @@ export default function App() {
                           onClick={() => usePowerup('booster')}
                           disabled={userInventory.booster <= 0 || (currentRoom && user.uid === currentRoom.currentDrawerId) || isBoosterActive}
                           playSound={playSound}
-                          title="Booster (+100 correct, -100 wrong)"
+                          title={t('shop_booster')}
                         >
                           <span className="text-[8px] md:text-[10px] font-black">{userInventory.booster}</span>
                         </Button>
@@ -4110,7 +4140,7 @@ export default function App() {
                           onClick={() => usePowerup('streak_saver')}
                           disabled={userInventory.streak_saver <= 0 || (currentRoom && user.uid === currentRoom.currentDrawerId) || isStreakSaverActive}
                           playSound={playSound}
-                          title="Streak Saver (Protect combo)"
+                          title={t('shop_streak')}
                         >
                           <span className="text-[8px] md:text-[10px] font-black">{userInventory.streak_saver}</span>
                         </Button>
@@ -4119,7 +4149,7 @@ export default function App() {
 
                     {user.uid === currentRoom.currentDrawerId && (
                       <div className="flex-1 lg:flex-none bg-white p-3 md:p-4 rounded-xl border border-slate-200 shadow-sm space-y-2 md:space-y-4">
-                        <h3 className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Tools</h3>
+                        <h3 className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">{t('tools')}</h3>
                         <div className="grid grid-cols-2 gap-2">
                           <Button 
                             variant={tool === 'pen' ? 'primary' : 'ghost'}
@@ -4129,7 +4159,7 @@ export default function App() {
                             onClick={() => setTool('pen')}
                             playSound={playSound}
                           >
-                            <span className="hidden xs:inline">Pen</span>
+                            <span className="hidden xs:inline">{t('pen')}</span>
                           </Button>
                           <Button 
                             variant={tool === 'eraser' ? 'primary' : 'ghost'}
@@ -4139,12 +4169,12 @@ export default function App() {
                             onClick={() => setTool('eraser')}
                             playSound={playSound}
                           >
-                            <span className="hidden xs:inline">Eraser</span>
+                            <span className="hidden xs:inline">{t('eraser')}</span>
                           </Button>
                         </div>
                         <div className="space-y-1 md:space-y-2">
                           <div className="flex justify-between items-center text-[10px] font-bold text-slate-400 uppercase">
-                            <span>Size</span>
+                            <span>{t('size')}</span>
                             <span>{brushWidth}px</span>
                           </div>
                           <input 
@@ -4171,7 +4201,7 @@ export default function App() {
                         </div>
                         {userInventory.brushSkins.length > 0 && (
                           <div className="space-y-1 md:space-y-2 pt-2 border-t border-slate-100">
-                            <div className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Brush Skins</div>
+                            <div className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">{t('brushSkins')}</div>
                             <div className="flex gap-1 flex-wrap">
                               <Button 
                                 variant={!selectedBrushSkin ? 'primary' : 'ghost'}
@@ -4183,7 +4213,7 @@ export default function App() {
                                 onClick={() => setSelectedBrushSkin(undefined)}
                                 playSound={playSound}
                               >
-                                Default
+                                {t('default')}
                               </Button>
                               {userInventory.brushSkins.map(skinId => (
                                 <Button 
@@ -4211,7 +4241,7 @@ export default function App() {
                           onClick={() => handleDraw([])}
                           playSound={playSound}
                         >
-                          <span className="hidden xs:inline">Clear</span>
+                          <span className="hidden xs:inline">{t('clear')}</span>
                         </Button>
                       </div>
                     )}
@@ -4234,7 +4264,7 @@ export default function App() {
                           ? "bg-indigo-600 text-white border-indigo-500 animate-pulse" 
                           : "bg-slate-100 text-slate-400 border-slate-200"
                       )}>
-                        {user.uid === currentRoom.currentDrawerId ? 'Drawing Area (Your Turn)' : 'Drawing Area'}
+                        {user.uid === currentRoom.currentDrawerId ? t('drawingAreaYourTurn') : t('drawingArea')}
                       </div>
                     </div>
 
@@ -4271,8 +4301,8 @@ export default function App() {
           >
             <div className="bg-white p-6 md:p-12 rounded-3xl shadow-2xl border border-slate-200">
               <Trophy size={isMobile ? 60 : 80} className="text-amber-400 mx-auto mb-4 md:mb-6" />
-              <h1 className="text-3xl md:text-4xl font-black text-slate-800 mb-2">Game Over!</h1>
-              <p className="text-slate-500 mb-6 md:mb-8 text-sm md:text-base">Here's how everyone did</p>
+              <h1 className="text-3xl md:text-4xl font-black text-slate-800 mb-2">{t('gameOver')}</h1>
+              <p className="text-slate-500 mb-6 md:mb-8 text-sm md:text-base">{t('resultsSubtitle')}</p>
 
                 <div className="space-y-3 md:space-y-4 mb-8 md:mb-12">
                   {[...players].sort((a, b) => b.score - a.score).map((p, i) => (
@@ -4283,11 +4313,11 @@ export default function App() {
                     </div>
                     <div className="flex items-center gap-4 md:gap-6">
                       <div className="flex flex-col items-end">
-                        <span className="text-[8px] md:text-[10px] font-bold text-slate-400 uppercase">Score</span>
+                        <span className="text-[8px] md:text-[10px] font-bold text-slate-400 uppercase">{t('score')}</span>
                         <span className="font-black text-indigo-600 text-sm md:text-base">{p.score}</span>
                       </div>
                       <div className="flex flex-col items-end">
-                        <span className="text-[8px] md:text-[10px] font-bold text-slate-400 uppercase">Coins</span>
+                        <span className="text-[8px] md:text-[10px] font-bold text-slate-400 uppercase">{t('coins')}</span>
                         <span className="font-black text-yellow-600 text-sm md:text-base">+{p.coins}</span>
                       </div>
                     </div>
@@ -4297,11 +4327,11 @@ export default function App() {
 
               <div className="mb-6 md:mb-8 p-4 bg-indigo-50 rounded-2xl border border-indigo-100 flex items-center justify-center gap-3">
                 <Coins size={20} className="text-yellow-500" />
-                <span className="text-indigo-900 font-bold text-sm md:text-base">Total Coins: <span className="text-lg md:text-xl font-black">{userCoins}</span></span>
+                <span className="text-indigo-900 font-bold text-sm md:text-base">{t('totalCoins')}: <span className="text-lg md:text-xl font-black">{userCoins}</span></span>
               </div>
 
               <div className="mb-6 text-slate-400 text-xs md:text-sm font-medium">
-                Returning to home in <span className="text-indigo-600 font-bold">{resultsCountdown}s</span>...
+                {t('returningToHome')} <span className="text-indigo-600 font-bold">{resultsCountdown}s</span>...
               </div>
 
               <div className="flex gap-4">
@@ -4313,7 +4343,7 @@ export default function App() {
                   onClick={startReplay}
                   playSound={playSound}
                 >
-                  Replay Drawing
+                  {t('replayDrawing')}
                 </Button>
                 <Button 
                   size="lg"
@@ -4321,7 +4351,7 @@ export default function App() {
                   onClick={leaveRoom}
                   playSound={playSound}
                 >
-                  Back to Menu
+                  {t('backToMenu')}
                 </Button>
               </div>
             </div>
@@ -4350,19 +4380,19 @@ export default function App() {
                   transition={{ repeat: Infinity, duration: 2 }}
                   className="absolute -top-2 -right-2 bg-indigo-600 text-white text-xs font-black px-3 py-1 rounded-full shadow-lg"
                 >
-                  DAY {dailyRewardInfo.streak}
+                  {t('dailyRewardStreak')} {dailyRewardInfo.streak}
                 </motion.div>
               </div>
 
-              <h2 className="text-3xl font-black text-slate-800 mb-2">Daily Reward!</h2>
-              <p className="text-slate-500 mb-8">You've logged in {dailyRewardInfo.streak} days in a row. Keep it up!</p>
+              <h2 className="text-3xl font-black text-slate-800 mb-2">{t('dailyRewardTitle')}</h2>
+              <p className="text-slate-500 mb-8">{t('dailyRewardSubtitle').replace('{streak}', dailyRewardInfo.streak.toString())}</p>
 
               <div className="bg-slate-50 rounded-3xl p-6 mb-8 border border-slate-100">
                 <div className="flex items-center justify-center gap-3 mb-2">
                   <Coins size={32} className="text-yellow-500" />
                   <span className="text-4xl font-black text-slate-800">+{dailyRewardInfo.reward}</span>
                 </div>
-                <span className="text-sm font-bold text-slate-400 uppercase tracking-widest">Coins Added</span>
+                <span className="text-sm font-bold text-slate-400 uppercase tracking-widest">{t('coinsAdded')}</span>
               </div>
 
               <Button
@@ -4371,7 +4401,7 @@ export default function App() {
                 onClick={() => setShowDailyReward(false)}
                 playSound={playSound}
               >
-                Awesome!
+                {t('awesome')}
               </Button>
             </motion.div>
           </div>
@@ -4395,12 +4425,12 @@ export default function App() {
                   <Gift size={48} className="text-amber-500" />
                 </div>
                 <div className="absolute -top-2 -right-2 bg-indigo-600 text-white text-xs font-black px-3 py-1 rounded-full shadow-lg">
-                  REWARDS
+                  {t('rewards')}
                 </div>
               </div>
 
-              <h2 className="text-3xl font-black text-slate-800 mb-2 italic uppercase tracking-tighter">Daily Rewards!</h2>
-              <p className="text-slate-500 mb-8 font-medium">You have a new reward waiting for you! Claim it now to boost your game.</p>
+              <h2 className="text-3xl font-black text-slate-800 mb-2 italic uppercase tracking-tighter">{t('dailyRewardsTitle')}</h2>
+              <p className="text-slate-500 mb-8 font-medium">{t('dailyRewardsSubtitle')}</p>
 
               <div className="flex flex-col gap-4 mb-8">
                 <Button
@@ -4415,7 +4445,7 @@ export default function App() {
                   }}
                   playSound={playSound}
                 >
-                  Go to Rewards
+                  {t('goToRewards')}
                 </Button>
                 <Button
                   variant="ghost"
@@ -4424,7 +4454,7 @@ export default function App() {
                   onClick={() => setShowDailyRewardsModal(false)}
                   playSound={playSound}
                 >
-                  Maybe Later
+                  {t('maybeLater')}
                 </Button>
               </div>
             </motion.div>
@@ -4448,8 +4478,8 @@ export default function App() {
                     <Play size={20} />
                   </div>
                   <div>
-                    <h2 className="text-xl font-black text-slate-800">Drawing Replay</h2>
-                    <p className="text-xs font-bold text-slate-400 uppercase tracking-wider">Time-lapse View</p>
+                    <h2 className="text-xl font-black text-slate-800">{t('drawingReplay')}</h2>
+                    <p className="text-xs font-bold text-slate-400 uppercase tracking-wider">{t('timeLapseView')}</p>
                   </div>
                 </div>
                 <Button 
@@ -4474,7 +4504,7 @@ export default function App() {
                 {isReplaying && (
                   <div className="absolute top-4 right-4 bg-white/80 backdrop-blur-sm px-4 py-2 rounded-full flex items-center gap-2 shadow-sm">
                     <div className="w-2 h-2 bg-rose-500 rounded-full animate-pulse" />
-                    <span className="text-[10px] font-black uppercase tracking-widest text-slate-600">Replaying...</span>
+                    <span className="text-[10px] font-black uppercase tracking-widest text-slate-600">{t('replaying')}</span>
                   </div>
                 )}
               </div>
@@ -4500,7 +4530,125 @@ export default function App() {
                   }}
                   playSound={playSound}
                 >
-                  {isReplaying ? 'Pause' : (replayIndex >= replayLines.length ? 'Replay' : 'Resume')}
+                  {isReplaying ? t('pause') : (replayIndex >= replayLines.length ? t('replay') : t('resume'))}
+                </Button>
+              </div>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      {/* Language Selector Modal */}
+      <AnimatePresence>
+        {showLanguageSelector && (
+          <div className="fixed inset-0 z-[200] flex items-center justify-center p-4 bg-slate-900/80 backdrop-blur-md">
+            <motion.div 
+              initial={{ scale: 0.9, opacity: 0 }}
+              animate={{ scale: 1, opacity: 1 }}
+              exit={{ scale: 0.9, opacity: 0 }}
+              className="w-full max-w-2xl bg-white rounded-[3rem] overflow-hidden shadow-2xl p-8 md:p-12"
+            >
+                <div className="text-center mb-10">
+                  <div className="w-20 h-20 bg-indigo-100 text-indigo-600 rounded-3xl flex items-center justify-center mx-auto mb-6">
+                    <Sparkles size={40} />
+                  </div>
+                  <h2 className="text-3xl font-black text-slate-800 mb-2">{t('selectLanguage')}</h2>
+                  <p className="text-slate-400 font-bold uppercase tracking-widest text-xs">{t('chooseHowToPlay')}</p>
+                </div>
+
+              <div className="grid grid-cols-2 md:grid-cols-4 gap-4 mb-10">
+                {(Object.keys(TRANSLATIONS) as Language[]).map((lang) => (
+                  <button
+                    key={lang}
+                    onClick={() => handleLanguageSelect(lang)}
+                    className={cn(
+                      "group relative p-6 rounded-3xl border-4 transition-all duration-300 flex flex-col items-center gap-3",
+                      selectedLanguage === lang 
+                        ? "border-indigo-600 bg-indigo-50 shadow-[0_8px_0_rgb(79,70,229)] -translate-y-1" 
+                        : "border-slate-100 bg-white hover:border-slate-200 hover:bg-slate-50"
+                    )}
+                  >
+                    <span className="text-3xl">
+                      {lang === 'en' && '🇺🇸'}
+                      {lang === 'es' && '🇪🇸'}
+                      {lang === 'fr' && '🇫🇷'}
+                      {lang === 'de' && '🇩🇪'}
+                      {lang === 'hi' && '🇮🇳'}
+                      {lang === 'zh' && '🇨🇳'}
+                      {lang === 'ja' && '🇯🇵'}
+                      {lang === 'pt' && '🇧🇷'}
+                    </span>
+                    <span className={cn(
+                      "font-black uppercase tracking-widest text-xs",
+                      selectedLanguage === lang ? "text-indigo-600" : "text-slate-400"
+                    )}>
+                      {lang === 'en' && 'English'}
+                      {lang === 'es' && 'Español'}
+                      {lang === 'fr' && 'Français'}
+                      {lang === 'de' && 'Deutsch'}
+                      {lang === 'hi' && 'हिन्दी'}
+                      {lang === 'zh' && '中文'}
+                      {lang === 'ja' && '日本語'}
+                      {lang === 'pt' && 'Português'}
+                    </span>
+                    {selectedLanguage === lang && (
+                      <motion.div 
+                        layoutId="active-lang"
+                        className="absolute -top-2 -right-2 w-6 h-6 bg-indigo-600 text-white rounded-full flex items-center justify-center shadow-lg"
+                      >
+                        <CheckCircle size={14} />
+                      </motion.div>
+                    )}
+                  </button>
+                ))}
+              </div>
+
+              <Button 
+                variant="primary" 
+                className="w-full h-16 rounded-2xl text-xl font-black uppercase tracking-widest shadow-[0_8px_0_rgb(67,56,202)] active:translate-y-1 active:shadow-none transition-all"
+                onClick={() => setShowLanguageSelector(false)}
+                playSound={playSound}
+              >
+                {t('continue')}
+              </Button>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      {/* Report Confirmation Modal */}
+      <AnimatePresence>
+        {reportingDrawerId && (
+          <div className="fixed inset-0 z-[110] flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm">
+            <motion.div 
+              initial={{ scale: 0.9, opacity: 0 }}
+              animate={{ scale: 1, opacity: 1 }}
+              exit={{ scale: 0.9, opacity: 0 }}
+              className="w-full max-w-md bg-white rounded-[2.5rem] overflow-hidden shadow-2xl p-8 text-center"
+            >
+              <div className="w-20 h-20 bg-rose-100 text-rose-600 rounded-3xl flex items-center justify-center mx-auto mb-6">
+                <AlertTriangle size={40} />
+              </div>
+              <h3 className="text-2xl font-black text-slate-800 mb-3">{t('reportDrawerTitle')}</h3>
+              <p className="text-slate-500 font-bold mb-8 leading-relaxed">
+                {t('reportDrawerDesc').replace('{coins}', '100')}
+              </p>
+              <div className="flex gap-4">
+                <Button 
+                  variant="ghost" 
+                  className="flex-1 h-14 rounded-2xl font-black uppercase tracking-widest"
+                  onClick={() => setReportingDrawerId(null)}
+                  playSound={playSound}
+                >
+                  {t('cancel')}
+                </Button>
+                <Button 
+                  variant="primary" 
+                  className="flex-1 h-14 rounded-2xl bg-rose-600 hover:bg-rose-700 text-white border-rose-600 font-black uppercase tracking-widest shadow-[0_4px_0_rgb(190,18,60)] active:translate-y-1 active:shadow-none transition-all"
+                  onClick={() => reportDrawer(reportingDrawerId)}
+                  playSound={playSound}
+                >
+                  {t('yesReport')}
                 </Button>
               </div>
             </motion.div>

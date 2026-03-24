@@ -25,6 +25,7 @@ export interface Room {
   createdAt: string;
   isQuickPlay?: boolean;
   hostId: string;
+  drawerRewarded?: boolean;
 }
 
 export interface Message {
