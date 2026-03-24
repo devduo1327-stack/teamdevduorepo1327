@@ -1,0 +1,149 @@
+{
+  "entities": {
+    "User": {
+      "title": "User",
+      "description": "Persistent user profile and coin balance",
+      "type": "object",
+      "properties": {
+        "displayName": { "type": "string" },
+        "avatarUrl": { "type": "string" },
+        "totalCoins": { "type": "integer" },
+        "stats": {
+          "type": "object",
+          "properties": {
+            "wins": { "type": "integer" },
+            "totalPoints": { "type": "integer" },
+            "gamesPlayed": { "type": "integer" }
+          }
+        },
+        "inventory": {
+          "type": "object",
+          "properties": {
+            "freeze": { "type": "integer" },
+            "hint": { "type": "integer" },
+            "reveal": { "type": "integer" },
+            "skip": { "type": "integer" },
+            "magnet": { "type": "integer" },
+            "booster": { "type": "integer" },
+            "brushSkins": { "type": "array", "items": { "type": "string" } },
+            "unlockedThemes": { "type": "array", "items": { "type": "string" } }
+          }
+        },
+        "streak": {
+          "type": "object",
+          "properties": {
+            "current": { "type": "integer" },
+            "lastCheckIn": { "type": "string", "format": "date-time" },
+            "max": { "type": "integer" }
+          }
+        },
+        "dailyRewards": {
+          "type": "object",
+          "properties": {
+            "lastClaimedAt": { "type": "integer" },
+            "claimedDays": { "type": "array", "items": { "type": "integer" } },
+            "isBeginnerTrackActive": { "type": "boolean" }
+          }
+        },
+        "lastActive": { "type": "string", "format": "date-time" },
+        "role": { "type": "string", "enum": ["user", "admin"] }
+      },
+      "required": ["displayName", "totalCoins", "lastActive", "stats"]
+    },
+    "Room": {
+      "title": "Room",
+      "description": "A game room where players join to play Zoodle",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "status": { "type": "string", "enum": ["waiting", "playing", "finished"] },
+        "currentRound": { "type": "integer" },
+        "totalRounds": { "type": "integer" },
+        "currentDrawerId": { "type": "string" },
+        "currentWord": { "type": "string" },
+        "timeLeft": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "lastActive": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "status", "createdAt"]
+    },
+    "Player": {
+      "title": "Player",
+      "description": "A player in a game room",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "score": { "type": "integer" },
+        "coins": { "type": "integer" },
+        "isReady": { "type": "boolean" },
+        "isHost": { "type": "boolean" },
+        "isBot": { "type": "boolean" },
+        "hasGuessedCorrectly": { "type": "boolean" },
+        "lastActive": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "score", "coins"]
+    },
+    "Message": {
+      "title": "Message",
+      "description": "A chat or guess message in a room",
+      "type": "object",
+      "properties": {
+        "senderId": { "type": "string" },
+        "senderName": { "type": "string" },
+        "text": { "type": "string" },
+        "type": { "type": "string", "enum": ["chat", "guess", "system"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["senderId", "senderName", "text", "type", "createdAt"]
+    },
+    "Drawing": {
+      "title": "Drawing",
+      "description": "The current drawing state of a room",
+      "type": "object",
+      "properties": {
+        "lines": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["lines", "updatedAt"]
+    },
+    "ClimbLeaderboardEntry": {
+      "title": "ClimbLeaderboardEntry",
+      "description": "A high score entry for Climb Mode",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "playerName": { "type": "string" },
+        "avatarUrl": { "type": "string" },
+        "score": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "playerName", "score", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": "User",
+      "description": "User profiles"
+    },
+    "/rooms/{roomId}": {
+      "schema": "Room",
+      "description": "Game room details"
+    },
+    "/rooms/{roomId}/players/{playerId}": {
+      "schema": "Player",
+      "description": "Players in the room"
+    },
+    "/rooms/{roomId}/messages/{messageId}": {
+      "schema": "Message",
+      "description": "Chat and guess history"
+    },
+    "/rooms/{roomId}/drawing/current": {
+      "schema": "Drawing",
+      "description": "Current canvas state"
+    },
+    "/climb_leaderboard/{id}": {
+      "schema": "ClimbLeaderboardEntry",
+      "description": "Global leaderboard for Climb Mode"
+    }
+  }
+}
